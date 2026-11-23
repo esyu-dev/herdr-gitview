@@ -80,7 +80,8 @@ export default class GitList extends View {
     // A lost op (app bug #1) never gets to its finally or its refresh: no
     // commit stays running, its own batches aren't skipped, and the repo
     // is shown as it is.
-    this.loads.onLost = (cx) => {
+    this.loads.onLost = (cx, names) => {
+      this.reviews.recover(cx, names);
       this.committing = 0;
       this.ownOp = null;
       // The pane's ask it was doing: answered once the repo is shown.
@@ -266,6 +267,8 @@ export default class GitList extends View {
     if (edge) event("list", { edge: edge === "shown" ? "shown" : { hidden: [...edge.hidden] } });
     if (edge === "shown") this.openOnShow(cx);
     else if (edge?.hidden) {
+      if (edge.hidden.has(this.opening?.tab)) this.opening = null;
+      for (const tab of edge.hidden) this.reviews.stop(tab, cx);
       for (const pane of panelDiffPanes()) if (edge.hidden.has(pane.tab)) run("pane.close", { pane: pane.pane });
       this.closeUnit(edge.hidden, cx);
     }
@@ -703,16 +706,21 @@ export default class GitList extends View {
     if (diffPane(tab)) return this.reviews.request(tab, cx, focusPane);
     // `opening`: a split on its way (bounded: a dropped exec never ends it).
     if (this.opening?.tab === tab && Date.now() - this.opening.at < 15000) return;
-    this.opening = { tab, at: Date.now() };
+    const opening = { tab, at: Date.now() };
+    this.opening = opening;
     cx.spawn(async (cx) => {
       try {
-        const { pane } = await gv(["sidebar", "--tab", tab, "--mod", "gitview-diff", "--props", JSON.stringify({ tab })]);
+        const { pane } = await gv(["sidebar", "--tab", tab, "--mod", "gitview-diff", "--props", JSON.stringify({ tab, reviewLoading: true })]);
+        if (this.opening !== opening || !this.place.shown()) {
+          if (!this.place.shown() && panes().some(p => p.pane === pane && p.mod === "gitview-diff")) run("pane.close", { pane });
+          return;
+        }
         this.reviews.request(tab, cx, focusPane);
         if (!focusPane && focused()?.tab === tab) this.focusList(cx);
       } catch (e) {
         this.flash.set(message(e));
       } finally {
-        this.opening = null;
+        if (this.opening === opening) this.opening = null;
         cx.notify();
       }
     });
@@ -726,7 +734,7 @@ export default class GitList extends View {
   replaceWithDiff(tab, pane, close, cx) {
     if (diffPane(tab)) return close();
     this.opening = { tab, at: Date.now() };
-    run("pane.split", { direction: "right", pane, mod: "gitview-diff", props: { tab } });
+    run("pane.split", { direction: "right", pane, mod: "gitview-diff", props: { tab, reviewLoading: true } });
     close();
     cx.spawn(async (cx) => {
       for (let i = 0; i < 40 && !diffPane(tab); i++) await cx.sleep(25);

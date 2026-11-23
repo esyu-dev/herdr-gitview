@@ -109,6 +109,33 @@ const gate = () => {
   return { p, open };
 };
 
+test("a panel hide bypasses a command worker waiting for review startup", async () => {
+  reset();
+  const hidden = gate();
+  const waiting = gate();
+  let n = 0;
+  world.nextCommand = () => ++n === 1 ? Promise.resolve("key:j")
+    : n === 2 ? hidden.p : new Promise(() => {});
+  const handled = [];
+  const loads = { names: () => "nvim-diff:tab1:1", idle: () => waiting.p };
+  commandLoop(cx, { loads, handle: command => handled.push(command), name: "gitview", tr: recorder() });
+  await tick();
+  hidden.open("hidden:space1");
+  await tick();
+  assert.deepEqual(handled, ["hidden:space1"]);
+});
+
+test("forgetting a cancelled review releases commands without waiting for its host call", { timeout: 1000 }, async () => {
+  const loads = new Loads();
+  const unfinished = gate();
+  loads.run(cx, "nvim-diff:tab1:1", () => unfinished.p, { quiet: true });
+  const idle = loads.idle(cx);
+  loads.forget("nvim-diff:tab1:1");
+  await idle;
+  unfinished.open();
+  assert.equal(loads.busy(), false);
+});
+
 test("a status asked three times while one runs runs once more, with the last ask", async () => {
   reset();
   const loads = new Loads();

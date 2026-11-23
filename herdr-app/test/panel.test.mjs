@@ -48,6 +48,23 @@ test("cmd-shift-g's hide closes the space it hid, even after a quick switch to a
   assert.equal(cycle.hiddenBy("spA").space, "spA");
 });
 
+test("panel focus targets the live Neovim review pane", () => {
+  reset({ panes: [{ tab: "t1", pane: "review-pane", terminal: "review-terminal" }] });
+  world.shared["gitview.reviewSessions"] = { t1: { terminal: "review-terminal" } };
+  listPlacement().focusSelf({ tab: () => "t1" }, { spawn() {} });
+  assert.deepEqual(world.runs, [
+    ["pane.focus", { terminal: "review-terminal" }],
+    ["pane.go", { direction: "right" }],
+  ]);
+});
+
+test("panel focus does not target a stale recorded review terminal", () => {
+  reset({ panes: [{ tab: "t1", pane: "loading-pane", mod: "gitview-diff" }] });
+  world.shared["gitview.reviewSessions"] = { t1: { terminal: "gone-terminal" } };
+  listPlacement().focusSelf({ tab: () => "t1" }, { spawn() {} });
+  assert.deepEqual(world.runs, [["pane.go", { direction: "right" }]]);
+});
+
 test("a hide the look saw first isn't closed a second time by cmd-shift-g's message", () => {
   reset({ spaces: [A], layout: panel(false) });
   const cycle = listPlacement().cycle();

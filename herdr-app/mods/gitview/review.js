@@ -1,7 +1,7 @@
 // The file list owns the embedded Neovim pane and its read-only snapshots.
 import { appHome, exec, focused, panes, readTextFile, run, setShared, shared, terminals, theme, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
-import { appCli, gv, onArgs } from "./engine.js";
+import { appCli, gv, message, onArgs } from "./engine.js";
 import { diffPane } from "./layout.js";
 import { liveView, notesKey, notesOf, removeNotes, upsertNote, viewIn } from "./shared.js";
 
@@ -34,7 +34,8 @@ export class Reviews {
   constructor(owner) {
     this.owner = owner;
     this.sessions = new Map();
-    this.starting = new Set();
+    this.starting = new Map();
+    this.nextJob = 0;
     this.focusWanted = new Set();
     this.owned = new Set();
   }
@@ -56,6 +57,7 @@ export class Reviews {
   }
 
   record(s) {
+    if (this.sessions.get(s.tab) !== s) return;
     const { id, tab, file, sock, terminal, at, ack } = s;
     setShared(REGISTRY, { ...(shared(REGISTRY) ?? {}), [tab]: { id, tab, file, sock, terminal, at, ack } });
   }
@@ -80,10 +82,8 @@ export class Reviews {
     if (s?.terminal) {
       if (terminals().some((t) => t.address === s.terminal && t.state === "live")) s.seen = true;
       else if (s.seen || Date.now() - s.at > 10000) {
-        if (!s.closing) {
-          s.closing = true;
-          this.owner.loads.run(cx, "close-review", async () => this.closeTab(tab), { quiet: true });
-        }
+        this.stop(tab, cx);
+        this.owner.openOnShow(cx);
         return;
       }
     }
@@ -91,11 +91,17 @@ export class Reviews {
     const notes = v ? notesOf(notesKey(v.on, v.root)) : [];
     const key = JSON.stringify([viewIn(tab)?.seq ?? 0, notes, s?.ack ?? 0, theme().background]);
     if (this.starting.has(tab) || s?.requested === key) return;
-    if (s) s.requested = key;
-    this.starting.add(tab);
-    this.owner.loads.latest(cx, `nvim-diff:${tab}`, async (cx) => {
-      try { await this.sync(tab, cx); }
-      finally { this.starting.delete(tab); }
+    const job = { name: `nvim-diff:${tab}:${++this.nextJob}` };
+    this.starting.set(tab, job);
+    // Review startup has side effects (a terminal and a placeholder). Unlike
+    // status reads, it must not be replayed by Loads.latest's revival logic.
+    this.owner.loads.run(cx, job.name, async (cx) => {
+      const current = () => this.starting.get(tab) === job;
+      try { await this.sync(tab, cx, current); }
+      catch (error) { if (current()) throw error; }
+      finally {
+        if (current()) this.starting.delete(tab);
+      }
     }, { quiet: true });
   }
 
@@ -106,12 +112,15 @@ export class Reviews {
     if (s) {
       s.requested = null;
       s.focus = focus;
-      if (focus && s.terminal) run("pane.focus", { terminal: s.terminal });
+      if (focus && panes().some(p => p.tab === tab && p.terminal === s.terminal)) {
+        run("pane.focus", { terminal: s.terminal });
+      }
     }
     this.look(cx);
   }
 
-  async sync(tab, cx) {
+  async sync(tab, cx, current = () => true) {
+    if (!current()) return;
     let s = this.session(tab);
     const placeholder = panes().find((p) => p.tab === tab && p.mod === "gitview-diff");
     if (!s && !placeholder) return;
@@ -119,13 +128,27 @@ export class Reviews {
       if (tab.includes("/")) throw new Error("Embedded diff review currently requires a local tab");
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
       const dir = `${appHome()}/data/gitview-review`;
-      await fs.mkdir(dir, { recursive: true });
       s = { id, tab, file: `${dir}/${id}.json`, sock: `${dir}/${id}.sock`, at: Date.now(), version: 0, ack: 0 };
       this.sessions.set(tab, s);
       this.owned.add(tab);
     }
+    const valid = () => current() && this.sessions.get(tab) === s;
+    try {
+      await this.syncSession(s, placeholder, cx, valid);
+    } finally {
+      // A late split reply belongs to the cancelled session, never the
+      // reopened one. Dispose only that session's terminal and files.
+      if (this.sessions.get(tab) !== s) await this.dispose(s);
+    }
+  }
+
+  async syncSession(s, placeholder, cx, valid) {
+    const tab = s.tab;
+    await fs.mkdir(`${appHome()}/data/gitview-review`, { recursive: true });
+    if (!valid()) return;
     if (this.focusWanted.delete(tab)) s.focus = true;
     const latest = await readTextFile(s.file);
+    if (!valid()) return;
     if (s.text === undefined || latest !== s.text) {
       s.text = latest;
       if (s.text) {
@@ -140,6 +163,7 @@ export class Reviews {
     const sides = s.snapshot?.identity === identity ? s.snapshot.sides : view ? await loadSides(view) : [
       { label: "before", text: "" }, { label: "after", text: "" },
     ];
+    if (!valid()) return;
     // A newer selection will be loaded on the next look, not paired with old contents.
     if ((viewIn(tab)?.seq ?? 0) !== (view?.seq ?? 0) && view) return;
     const allNotes = view ? notesOf(notesKey(view.on, view.root)) : [];
@@ -151,11 +175,14 @@ export class Reviews {
     const requested = JSON.stringify([stored?.seq ?? 0, allNotes, snapshot.ack, snapshot.palette.background]);
     const text = JSON.stringify(snapshot);
     await writeTextFile(s.file, text, s.text ?? null);
+    if (!valid()) return;
     s.text = text;
     s.version = snapshot.version;
     s.snapshot = snapshot;
     if (!s.terminal) {
+      if (!placeholder || !panes().some(p => p.pane === placeholder.pane && p.mod === "gitview-diff")) return;
       const measured = await exec("node", [`${appHome()}/mods/gitview/pane-state.mjs`, tab, placeholder.pane]);
+      if (!valid()) return;
       if (measured.code !== 0) throw new Error(measured.stderr || "Cannot read the review pane's size");
       const sizes = JSON.parse(measured.stdout);
       const script = `${appHome()}/mods/gitview/review.lua`;
@@ -163,26 +190,35 @@ export class Reviews {
         "--cmd", `lua GitviewReview = dofile(${luaString(script)})`,
         "-c", `lua GitviewReview.open(${luaString(s.file)})`];
       const made = await appCli(["do", "pane.split", JSON.stringify({ pane: placeholder.pane, direction: "right", argv })]);
+      if (made?.terminal) s.terminal = made.terminal;
+      if (!valid()) return;
       if (!made?.terminal) throw new Error(made?.error ?? "Neovim diff pane did not open");
-      s.terminal = made.terminal;
+      // The CLI acknowledgement may arrive before the live pane snapshot.
+      // Keep the loading slot until the terminal can actually be targeted.
+      for (let i = 0; i < 40 && valid() && !panes().some(p => p.tab === tab && p.terminal === s.terminal); i++) await cx.sleep(50);
+      if (!valid()) return;
+      if (!panes().some(p => p.tab === tab && p.terminal === s.terminal)) {
+        throw new Error("Neovim review pane did not become visible");
+      }
       this.record(s);
-      const closed = await appCli(["do", "pane.close", JSON.stringify({ pane: placeholder.pane })]);
-      if (closed?.error || !closed) throw new Error(closed?.error ?? "Cannot replace the temporary diff pane");
+      // Closing a mod pane can strand an in-flight host exec. Dispatch the
+      // replacement and size restoration without awaiting our own removal.
+      run("pane.close", { pane: placeholder.pane });
       // Splitting halves the slot's weight; closing its old half redistributes
       // that weight to the other panes. Restore the complete sibling allocation.
       for (const size of sizes) {
-        const resized = await appCli(["do", "layout.resize", JSON.stringify({ ...size,
+        run("layout.resize", { ...size,
           id: size.id === placeholder.pane ? made.pane : size.id,
-        })]);
-        if (!resized || resized.error) throw new Error(resized?.error ?? "Cannot restore the review width");
+        });
       }
       if (!s.focus && focused()?.tab === tab) this.owner.focusList(cx);
     } else {
       const r = await exec("nvim", ["--server", s.sock, "--remote-expr",
         `luaeval('GitviewReview.open(_A)', ${vimString(s.file)})`]);
+      if (!valid()) return;
       if (r.code !== 0) throw new Error(r.stderr || r.stdout);
     }
-    if (s.focus && focused()?.tab === tab) {
+    if (s.focus && focused()?.tab === tab && panes().some(p => p.tab === tab && p.terminal === s.terminal)) {
       run("pane.focus", { terminal: s.terminal });
       s.focus = false;
     }
@@ -199,6 +235,7 @@ export class Reviews {
     if (Number(seq) <= s.ack) return this.sync(s.tab, cx);
     const path = `${s.file}.event-${seq}`;
     const event = JSON.parse(await readTextFile(path));
+    if (this.sessions.get(s.tab) !== s) return;
     await fs.unlink(path);
     if (event.session !== s.id) throw new Error("Invalid review session");
     if (event.op === "note") {
@@ -220,8 +257,10 @@ export class Reviews {
       else if (event.op === "reload") { s.snapshot = null; this.owner.refresh(cx); }
       else if (event.op === "files") this.owner.focusList(cx);
       else if (event.op === "pane-go") {
-        run("pane.focus", { terminal: s.terminal });
-        run("pane.go", { direction: event.direction });
+        if (panes().some(p => p.tab === s.tab && p.terminal === s.terminal)) {
+          run("pane.focus", { terminal: s.terminal });
+          run("pane.go", { direction: event.direction });
+        }
       }
     }
     s.ack = Math.max(s.ack ?? 0, Number(seq));
@@ -230,16 +269,50 @@ export class Reviews {
     await this.sync(s.tab, cx);
   }
 
-  async closeTab(tab) {
+  cancel(tab) {
     const s = this.session(tab);
-    if (!s) return;
+    const job = this.starting.get(tab);
+    if (job) this.owner.loads.forget(job.name);
+    this.starting.delete(tab);
+    this.focusWanted.delete(tab);
     const registry = { ...(shared(REGISTRY) ?? {}) };
-    delete registry[tab];
-    setShared(REGISTRY, registry);
+    if (s && registry[tab]?.id === s.id) {
+      delete registry[tab];
+      setShared(REGISTRY, registry);
+    }
     this.sessions.delete(tab);
     this.owned.delete(tab);
-    if (s.terminal) await exec("hc", ["kill", s.terminal]);
+    return s;
+  }
+
+  stop(tab, cx) {
+    const s = this.cancel(tab);
+    // Cleanup of the old session must not block commands in the reopened one.
+    if (s) cx.spawn(async () => {
+      try { await this.dispose(s); }
+      catch (error) { this.owner.flash.set(message(error)); }
+    });
+  }
+
+  recover(cx, names) {
+    for (const [tab, job] of this.starting) {
+      if (!names.includes(job.name)) continue;
+      this.stop(tab, cx);
+      if (tab === this.owner.tab() && this.owner.place.shown()) this.owner.openOnShow(cx);
+    }
+  }
+
+  async dispose(s) {
+    if (s.terminal && s.disposedTerminal !== s.terminal) {
+      s.disposedTerminal = s.terminal;
+      await exec("hc", ["kill", s.terminal]);
+    }
     for (const path of [s.file, s.sock]) await fs.unlink(path).catch((e) => { if (e.code !== "ENOENT") throw e; });
+  }
+
+  async closeTab(tab) {
+    const s = this.cancel(tab);
+    if (s) await this.dispose(s);
   }
 
   async close() {

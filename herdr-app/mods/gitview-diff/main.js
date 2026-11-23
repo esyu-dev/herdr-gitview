@@ -76,6 +76,10 @@ const noteSide = (v) => (!v || v.commit || v.section === "branch" ? null : Boole
 
 export default class GitDiff extends View {
   init(_props, cx) {
+    // The list replaces this slot with its embedded Neovim review. Do not
+    // load or briefly render the legacy native diff while Neovim starts.
+    this.reviewLoading = Boolean(props()?.reviewLoading);
+    if (this.reviewLoading) return;
     this.tr = new Tracer("pane", () => {
       const tab = this.tab();
       return { tab, space: spaces().find((s) => s.tabs.some((t) => t.id === tab))?.id ?? null };
@@ -629,6 +633,9 @@ export default class GitDiff extends View {
   }
 
   render(cx) {
+    if (this.reviewLoading) return v_flex().id("gitview-review-loading").size_full()
+      .items_center().justify_center().bg(theme().background).text_color(theme().muted)
+      .child("Starting Neovim review…");
     return this.tr.render(() => this.draw(cx));
   }
 

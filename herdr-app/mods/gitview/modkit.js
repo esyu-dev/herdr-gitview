@@ -57,6 +57,13 @@ export class Loads {
     return this.live() > 0;
   }
 
+  // The owner cancelled a side-effecting operation. Its host call may never
+  // settle, but commands must no longer wait for that obsolete operation.
+  forget(what) {
+    for (const [id, load] of this.running) if (load.what === what) this.running.delete(id);
+    if (!this.busy()) this.waiters.splice(0).forEach(resolve => resolve());
+  }
+
   // Whether to show the spinner: a load that isn't quiet has run SPIN_MS
   // (the short ones never blink it).
   shown() {
@@ -311,9 +318,24 @@ export function followStamp(watcher) {
 export function commandLoop(cx, { loads, before, handle, flash, name, tr = tracer() }) {
   const queue = [];
   let wake = null;
-  cx.spawn(async () => {
+  cx.spawn(async (cx) => {
     for (;;) {
-      queue.push(await nextCommand());
+      const command = await nextCommand();
+      // Hiding cancels review startup. It must reach the lifecycle handler
+      // even while the ordinary command worker is waiting for that startup.
+      if (command.startsWith("hidden:")) {
+        const safe = tracedCommand(command);
+        try {
+          tr.line("input", { command: safe });
+          handle(command, cx);
+          cx.notify();
+        } catch (e) {
+          tr.warn(`${name}: ${safe}: ${message(e)}`, { level: "error" });
+          flash?.set(message(e));
+        }
+        continue;
+      }
+      queue.push(command);
       if (wake) wake();
     }
   });

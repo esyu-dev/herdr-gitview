@@ -40,7 +40,7 @@ export default class GitviewTab extends View {
       if (own) return run("tab.select", { id: own });
       const { cwd, on } = location();
       const before = new Set(space.tabs.map((t) => t.id));
-      run("tab.new", { name: "gitview", space: space.id, mod: "gitview-diff", props: { space: space.id, own: true } });
+      run("tab.new", { name: "gitview", space: space.id, mod: "gitview-diff", props: { space: space.id, own: true, reviewLoading: true } });
       // The new tab shows up in spaces() a moment later; in a window that
       // isn't drawn this copy's spaces() can lag for good, so after 2 s
       // the app is asked (`herdr-app ls`).
